@@ -69,12 +69,66 @@ UNIVERSE_CACHE = DATA_DIR / "universe.csv"
 # ==============================================================================
 # 1. 取得上市櫃普通股清單與產業分類
 # ==============================================================================
+EXCLUDED_INDUSTRIES = {
+    "ETF", "ETN", "受益證券", "存託憑證", "指數投資證券",
+    "大盤", "Index", "所有證券", "權證",
+}
+
+
 def _map_industry(raw_val: str) -> str:
     val = str(raw_val or "").strip()
     if not val:
         return "未分類"
     padded = val.zfill(2) if val.isdigit() else val
     return INDUSTRY_MAP.get(padded, val)
+
+
+def _fetch_finmind_list() -> list[dict]:
+    """透過 FinMind 公開資料集一次取得上市＋上櫃清單（對海外雲端伺服器穩定）。"""
+    resp = requests.get(
+        "https://api.finmindtrade.com/api/v4/data",
+        params={"dataset": "TaiwanStockInfo"},
+        timeout=30,
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    rows = payload.get("data", [])
+    if not rows:
+        raise ValueError(f"FinMind 回傳空資料：{payload.get('msg')}")
+
+    df_raw = pd.DataFrame(rows)
+    df_raw = df_raw[df_raw["type"].isin(["twse", "tpex"])].copy()
+
+    # 若曾經轉上市/上櫃留下重複列，優先保留最新日期與上市(twse)紀錄
+    df_raw["_priority"] = np.where(df_raw["type"] == "twse", 1, 0)
+    if "date" in df_raw.columns:
+        df_raw["date"] = df_raw["date"].fillna("").astype(str)
+        sort_cols = ["date", "_priority"]
+    else:
+        sort_cols = ["_priority"]
+    df_raw = df_raw.sort_values(sort_cols, ascending=False).drop_duplicates(subset=["stock_id"])
+
+    items = []
+    for _, r in df_raw.iterrows():
+        code = str(r.get("stock_id") or "").strip()
+        if not re.fullmatch(r"\d{4}", code):
+            continue
+        if code.startswith("00") or code.startswith("91"):  # 排除 ETF 與 TDR
+            continue
+        ind = str(r.get("industry_category") or "未分類").strip()
+        if ind in EXCLUDED_INDUSTRIES:
+            continue
+        name = str(r.get("stock_name") or code).strip()
+        is_twse = r.get("type") == "twse"
+        items.append({
+            "ticker": f"{code}{'.TW' if is_twse else '.TWO'}",
+            "code": code,
+            "name": name,
+            "market": "上市" if is_twse else "上櫃",
+            "industry": ind,
+        })
+    return items
 
 
 def _fetch_openapi_list(url: str, suffix: str, market_label: str) -> list[dict]:
@@ -86,7 +140,7 @@ def _fetch_openapi_list(url: str, suffix: str, market_label: str) -> list[dict]:
         code = str(r.get("公司代號") or r.get("SecuritiesCompanyCode") or "").strip()
         if not re.fullmatch(r"\d{4}", code):
             continue
-        if code.startswith("91"):  # 排除 TDR
+        if code.startswith("00") or code.startswith("91"):
             continue
         name = str(r.get("公司簡稱") or r.get("CompanyAbbreviation") or r.get("公司名稱") or code).strip()
         ind = _map_industry(r.get("產業別") or r.get("IndustryCategory") or "")
@@ -101,26 +155,39 @@ def _fetch_openapi_list(url: str, suffix: str, market_label: str) -> list[dict]:
 
 
 def load_universe() -> pd.DataFrame:
-    """優先嘗試即時抓取證交所/櫃買清單，若連線受限則改讀 data/universe.csv。"""
-    records = []
+    """優先使用 FinMind（海外 IP 穩定），失敗才備援改抓證交所/櫃買與本地 CSV。"""
+    # 1. 優先：FinMind TaiwanStockInfo
     try:
-        twse = _fetch_openapi_list(
-            "https://openapi.twse.com.tw/v1/opendata/t187ap03_L", ".TW", "上市"
-        )
-        tpex = _fetch_openapi_list(
-            "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O", ".TWO", "上櫃"
-        )
-        records = twse + tpex
-        print(f"[Universe] OpenAPI 抓取成功：上市 {len(twse)} 檔、上櫃 {len(tpex)} 檔")
+        records = _fetch_finmind_list()
+        if len(records) >= 1200:
+            df_u = pd.DataFrame(records).drop_duplicates(subset=["code"]).reset_index(drop=True)
+            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+            df_u.to_csv(OUTPUT_DIR / "universe_latest.csv", index=False, encoding="utf-8-sig")
+            print(f"[Universe] FinMind 抓取成功：共 {len(df_u)} 檔上市櫃普通股")
+            return df_u
     except Exception as e:
-        print(f"[Universe] OpenAPI 抓取失敗（改用本地快取）：{e}")
+        print(f"[Universe] FinMind 抓取失敗（改試 OpenAPI）：{e}")
 
-    if len(records) >= 1200:
+    # 2. 備援：證交所與櫃買分開抓取（單邊逾時不影響另一邊）
+    records = []
+    for url, suffix, label in [
+        ("https://openapi.twse.com.tw/v1/opendata/t187ap03_L", ".TW", "上市"),
+        ("https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O", ".TWO", "上櫃"),
+    ]:
+        try:
+            part = _fetch_openapi_list(url, suffix, label)
+            records.extend(part)
+            print(f"[Universe] OpenAPI {label} 抓取成功：{len(part)} 檔")
+        except Exception as e:
+            print(f"[Universe] OpenAPI {label} 抓取失敗：{e}")
+
+    if len(records) >= 800:
         df_u = pd.DataFrame(records).drop_duplicates(subset=["code"]).reset_index(drop=True)
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         df_u.to_csv(OUTPUT_DIR / "universe_latest.csv", index=False, encoding="utf-8-sig")
         return df_u
 
+    # 3. 最後備援：本地快取 data/universe.csv
     if UNIVERSE_CACHE.exists():
         df_u = pd.read_csv(UNIVERSE_CACHE, dtype={"code": str})
         df_u["code"] = df_u["code"].str.zfill(4)
@@ -130,10 +197,8 @@ def load_universe() -> pd.DataFrame:
         return df_u
 
     raise RuntimeError(
-        "無法取得台股清單：OpenAPI 連線失敗且找不到 data/universe.csv。請先於本地執行產生清單後上傳。"
+        "無法取得台股清單：FinMind 與 OpenAPI 均連線失敗且找不到 data/universe.csv。"
     )
-
-
 # ==============================================================================
 # 2. 休市日偵測與大盤基準數據
 # ==============================================================================
