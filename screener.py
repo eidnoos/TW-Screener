@@ -42,6 +42,26 @@ REBREAK_MIN_BARS = 10            # 距離前一次歷史高點至少整理 10 �
 REBREAK_MAX_BARS = 90            # 最多 90 個交易日內重新突破
 REBREAK_MAX_DD = 0.20            # 高檔換手期間最大回檔不超過 20%
 
+# 新增提醒條件：盤整區間帶量突破(盤中 or 收盤)糾結均線 (5, 10, 20, 60MA)
+# （注意：下方數值單位皆為百分比 %）
+TANGLE_LOOKBACK_DAYS = 20        # 往回掃描均線糾結的天數（涵蓋甩轎前已緊密糾結的結構）
+TANGLE_MIN_SPREAD_PCT = 5.5      # 期間內至少 1 天四線最大差距 <= 5.5%
+TANGLE_LOOSE_SPREAD_PCT = 7.0    # 期間內至少 N 天四線差距 <= 7.0%
+TANGLE_PERSIST_DAYS = 5          # 維持糾結的最低天數
+TANGLE_BOX_DAYS = 60             # 盤整箱型檢視天數（不含今日）
+TANGLE_MAX_BOX_RANGE_PCT = 38.0  # 60日最大振幅上限 %（容許小幅假跌破甩轎）
+TANGLE_MIN_MA60_SLOPE_PCT = -3.0 # 60MA 近20日斜率下限 %（走平或上揚，排除空頭急跌）
+TANGLE_MAX_DRAWDOWN_PCT = -28.0  # 近15日低點距60日高點最大回撤 %（排除跌深反彈）
+TANGLE_MIN_VOL_RATIO = 1.5       # 相對前20日均量的最小量比
+TANGLE_CLOSE_MIN_RET_PCT = 2.0   # 收盤突破最低漲幅 %
+TANGLE_HIGH_MIN_RET_PCT = 1.5    # 盤中突破（未站穩）最低漲幅 %
+
+MAIN_BREAKOUT_CATEGORIES = {
+    "型態三_第二段滾水區",
+    "型態二_歷史新高",
+    "型態一_區間新高",
+}
+
 # 批次抓取設定（控制請求速度，降低限流機率）
 CHUNK_SIZE = 80
 CHUNK_SLEEP_SEC = 1.5
@@ -199,6 +219,8 @@ def load_universe() -> pd.DataFrame:
     raise RuntimeError(
         "無法取得台股清單：FinMind 與 OpenAPI 均連線失敗且找不到 data/universe.csv。"
     )
+
+
 # ==============================================================================
 # 2. 休市日偵測與大盤基準數據
 # ==============================================================================
@@ -258,8 +280,6 @@ def check_market_open(today_tw) -> tuple[bool, dict]:
 # 3. 單檔個股右側型態判定引擎
 # ==============================================================================
 def analyze_stock(df: pd.DataFrame, meta: dict, market_date_str: str, bench: dict) -> dict | None:
-    df = df.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
-    df = df[df["Volume"] > 0]
     if len(df) < 85:
         return None
 
@@ -410,6 +430,152 @@ def analyze_stock(df: pd.DataFrame, meta: dict, market_date_str: str, bench: dic
     }
 
 
+def analyze_tangle_breakout(df: pd.DataFrame, meta: dict, market_date_str: str, bench: dict) -> dict | None:
+    """
+    獨立條件提醒：盤整區間內，帶量突破(盤中 or 收盤)糾結均線 (5, 10, 20, 60MA)。
+    刻意獨立於 analyze_stock 的 close_pos / 嚴格多頭均線濾網之外，
+    以涵蓋「糾結後小幅甩轎、今日剛穿線起漲（如 2379）」或「盤中突破未站穩」的提早訊號。
+    """
+    if len(df) < 85:
+        return None
+
+    last_date_str = pd.to_datetime(df.index[-1]).strftime("%Y-%m-%d")
+    if last_date_str != market_date_str:
+        return None
+
+    close_s = df["Close"].astype(float)
+    high_s = df["High"].astype(float)
+    low_s = df["Low"].astype(float)
+    open_s = df["Open"].astype(float)
+    vol_s = df["Volume"].astype(float)
+
+    past = df.iloc[:-1]
+    close = float(close_s.iloc[-1])
+    high = float(high_s.iloc[-1])
+    low = float(low_s.iloc[-1])
+    open_ = float(open_s.iloc[-1])
+    vol = float(vol_s.iloc[-1])
+    prev_close = float(past["Close"].iloc[-1])
+    if prev_close <= 0:
+        return None
+
+    # --- A. 流動性濾網（與主策略一致）---
+    turnover_twd = close * vol
+    if not (turnover_twd >= MIN_TURNOVER_TWD or vol >= MIN_VOLUME_SHARES):
+        return None
+
+    # --- B. 量能與漲幅計算 ---
+    daily_ret_pct = (close / prev_close - 1) * 100
+    is_limit_up_lock = (daily_ret_pct >= 9.4) and (abs(high - low) / max(close, 1e-6) < 0.002)
+    vol_ma20 = float(past["Volume"].astype(float).tail(20).mean())
+    if vol_ma20 <= 0:
+        return None
+    vol_ratio = vol / vol_ma20
+    if not ((vol_ratio >= TANGLE_MIN_VOL_RATIO) or (is_limit_up_lock and vol_ratio >= 0.8)):
+        return None
+
+    # --- C. 均線糾結檢查（回溯 t-20 ~ t-1，避開甩轎當下暫時拉開 5MA）---
+    ma5 = close_s.rolling(5).mean()
+    ma10 = close_s.rolling(10).mean()
+    ma20 = close_s.rolling(20).mean()
+    ma60 = close_s.rolling(60).mean()
+    ma120 = close_s.rolling(120).mean()
+    ma240 = close_s.rolling(240).mean()
+
+    if pd.isna(ma60.iloc[-1]) or pd.isna(ma60.iloc[-21]) or float(ma60.iloc[-21]) <= 0:
+        return None
+
+    ma_df = pd.concat([ma5, ma10, ma20, ma60], axis=1)
+    ma_max = ma_df.max(axis=1)
+    ma_min = ma_df.min(axis=1)
+    spread_pct = (ma_max - ma_min) / ma_min.replace(0, np.nan) * 100.0
+
+    hist_spread = spread_pct.iloc[-(TANGLE_LOOKBACK_DAYS + 1):-1].dropna()
+    if len(hist_spread) < TANGLE_LOOKBACK_DAYS - 2:
+        return None
+
+    min_spread = float(hist_spread.min())
+    tangle_days = int((hist_spread <= TANGLE_LOOSE_SPREAD_PCT).sum())
+    if min_spread > TANGLE_MIN_SPREAD_PCT or tangle_days < TANGLE_PERSIST_DAYS:
+        return None
+
+    # --- D. 盤整箱型＋排除急跌空頭反彈 ---
+    box_df = past.tail(TANGLE_BOX_DAYS)
+    box_high = float(box_df["High"].astype(float).max())
+    box_low = float(box_df["Low"].astype(float).min())
+    if box_low <= 0 or box_high <= 0:
+        return None
+    box_range_pct = (box_high - box_low) / box_low * 100.0
+    if box_range_pct > TANGLE_MAX_BOX_RANGE_PCT:
+        return None
+
+    ma60_slope_pct = float((ma60.iloc[-1] / ma60.iloc[-21] - 1.0) * 100.0)
+    if ma60_slope_pct < TANGLE_MIN_MA60_SLOPE_PCT:
+        return None
+
+    recent_low_15 = float(past["Low"].astype(float).tail(15).min())
+    drawdown_pct = (recent_low_15 / box_high - 1.0) * 100.0
+    if drawdown_pct < TANGLE_MAX_DRAWDOWN_PCT:
+        return None
+
+    # --- E. 首日突破觸發（盤中 or 收盤）---
+    prev_ma_max = float(ma_max.iloc[-2])
+    ma_max_now = float(ma_max.iloc[-1])
+    if pd.isna(prev_ma_max) or pd.isna(ma_max_now) or prev_close > prev_ma_max * 1.005:
+        return None
+
+    is_close_break = (
+        close > ma_max_now
+        and daily_ret_pct >= TANGLE_CLOSE_MIN_RET_PCT
+        and close >= open_ * 0.995  # 排除明顯開高走低長黑 K
+    )
+    is_intraday_break = (
+        high > ma_max_now
+        and close <= ma_max_now
+        and daily_ret_pct >= TANGLE_HIGH_MIN_RET_PCT
+    )
+    if not (is_close_break or is_intraday_break):
+        return None
+
+    # --- F. 相對強度與長天期均線位階標記 ---
+    rs_20d = (close / float(close_s.iloc[-21]) - 1) * 100 - bench["twii_ret_20d"]
+    rs_60d = (close / float(close_s.iloc[-61]) - 1) * 100 - bench["twii_ret_60d"]
+
+    notes = []
+    if pd.notna(ma240.iloc[-1]):
+        notes.append("年線上" if close >= float(ma240.iloc[-1]) else "⚠️年線下")
+    if pd.notna(ma120.iloc[-1]) and close < float(ma120.iloc[-1]):
+        notes.append("⚠️半年線反壓")
+    note_str = "｜" + "/".join(notes) if notes else ""
+
+    break_type = "收盤突破" if is_close_break else "盤中突破(未站穩)"
+    category = (
+        "提醒_糾結均線突破(收盤)" if is_close_break else "提醒_糾結均線突破(盤中)"
+    )
+
+    return {
+        "category": category,
+        "code": meta["code"],
+        "name": meta["name"],
+        "market": meta["market"],
+        "industry": meta["industry"],
+        "close": round(close, 2),
+        "ret_pct": round(daily_ret_pct, 2),
+        "turnover_亿": round(turnover_twd / 1e8, 2),
+        "vol_lots": int(round(vol / 1000)),
+        "vol_ratio": round(vol_ratio, 2),
+        "coil_pct": round(box_range_pct, 1),
+        "rs_20d": round(rs_20d, 1),
+        "rs_60d": round(rs_60d, 1),
+        "signal": (
+            f"{break_type}4線({ma_max_now:.1f})"
+            f"｜20D最緊{min_spread:.1f}%({tangle_days}日)"
+            f"｜60MA{ma60_slope_pct:+.1f}%{note_str}"
+        ),
+        "limit_up_lock": is_limit_up_lock,
+    }
+
+
 # ==============================================================================
 # 4. 批次下載全市場與執行篩選
 # ==============================================================================
@@ -455,9 +621,18 @@ def run_screening(universe: pd.DataFrame, bench: dict) -> pd.DataFrame:
                 else:
                     continue
 
+                sub = sub.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+                sub = sub[sub["Volume"] > 0]
+                if len(sub) < 85:
+                    continue
+
                 res = analyze_stock(sub, meta_map[t], market_date_str, bench)
                 if res:
                     results.append(res)
+
+                tangle_res = analyze_tangle_breakout(sub, meta_map[t], market_date_str, bench)
+                if tangle_res:
+                    results.append(tangle_res)
             except Exception:
                 continue
 
@@ -478,7 +653,18 @@ def run_screening(universe: pd.DataFrame, bench: dict) -> pd.DataFrame:
 # ==============================================================================
 def build_reports(df: pd.DataFrame, bench: dict) -> tuple[str, str, str]:
     d = bench["market_date"]
-    subject = f"台股右側滾水區初篩 {d}｜命中 {len(df)} 檔"
+
+    if not df.empty:
+        tangle_mask = df["category"].str.startswith("提醒_糾結均線突破")
+        main_cnt = int((~tangle_mask).sum())
+        tangle_cnt = int(tangle_mask.sum())
+    else:
+        main_cnt = 0
+        tangle_cnt = 0
+
+    subject = f"台股右側滾水區初篩 {d}｜命中 {main_cnt} 檔"
+    if tangle_cnt > 0:
+        subject += f"｜糾結突破提醒 {tangle_cnt} 檔"
 
     rebalance_warn = ""
     if bench["is_rebalance_day"]:
@@ -489,11 +675,11 @@ def build_reports(df: pd.DataFrame, bench: dict) -> tuple[str, str, str]:
         f"季線 {'站上' if bench['above_ma60'] else '跌破'}（{bench['twii_ma60']}）"
     )
 
-    # 族群共振統計（僅計算已突破三類，不含前兆）
+    # 族群共振統計（僅計算已突破三類，不含前兆與糾結提醒，避免重複計數）
     sector_lines = []
     sector_html_rows = ""
     if not df.empty:
-        brk = df[df["category"] != "前兆_帶量測試上緣"]
+        brk = df[df["category"].isin(MAIN_BREAKOUT_CATEGORIES)]
         if not brk.empty:
             grp = (
                 brk.groupby("industry")
@@ -516,11 +702,13 @@ def build_reports(df: pd.DataFrame, bench: dict) -> tuple[str, str, str]:
         ("型態二_歷史新高", "型態二：歷史新高（ATH）"),
         ("型態一_區間新高", "型態一：日/週 K 橫盤區間新高（含週期分級）"),
         ("前兆_帶量測試上緣", "創高前兆：橫盤區間內帶量測試上緣"),
+        ("提醒_糾結均線突破(收盤)", "條件提醒：盤整帶量突破糾結均線（5/10/20/60MA・收盤站上）"),
+        ("提醒_糾結均線突破(盤中)", "條件提醒：盤整帶量突破糾結均線（5/10/20/60MA・盤中突破未站穩）"),
     ]
 
     html_sections = ""
     gemini_paste_lines = [
-        f"以下是 {d} Python 全市場初篩（已過濾流動性與跌深反彈）名單，請幫我做：1. 往外畫圈族群共振分析（同產業→同集團→大題材）、2. 三大法人籌碼與融資檢核、3. 營收催化劑與被動換倉雜訊排雷。",
+        f"以下是 {d} Python 全市場初篩（已過濾流動性與跌深反彈，含糾結均線突破提醒）名單，請幫我做：1. 往外畫圈族群共振分析（同產業→同集團→大題材）、2. 三大法人籌碼與融資檢核、3. 營收催化劑與被動換倉雜訊排雷。",
         f"大盤：加權收 {bench['twii_close']} ({bench['twii_chg_pct']:+.2f}%)，{ma_status}",
     ]
     if rebalance_warn:
@@ -528,6 +716,9 @@ def build_reports(df: pd.DataFrame, bench: dict) -> tuple[str, str, str]:
 
     for key, title in sections:
         sub = df[df["category"] == key] if not df.empty else pd.DataFrame()
+        border_color = "#dd6b20" if key.startswith("提醒_") else "#2b6cb0"
+        thead_bg = "#fffaf0" if key.startswith("提醒_") else "#f0f4f8"
+
         if sub.empty:
             html_sections += f"<h3>{title}</h3><p style='color:#666;'>今日無符合條件標的。</p>"
             continue
@@ -554,9 +745,9 @@ def build_reports(df: pd.DataFrame, bench: dict) -> tuple[str, str, str]:
             )
 
         html_sections += f"""
-        <h3 style="margin-top:20px;border-bottom:2px solid #2b6cb0;padding-bottom:4px;">{title}（{len(sub)} 檔）</h3>
+        <h3 style="margin-top:20px;border-bottom:2px solid {border_color};padding-bottom:4px;">{title}（{len(sub)} 檔）</h3>
         <table border="1" cellpadding="6" cellspacing="0" style="border-collapse:collapse;width:100%;font-size:13px;border-color:#ddd;">
-          <thead style="background:#f0f4f8;">
+          <thead style="background:{thead_bg};">
             <tr>
               <th>代號/名稱</th><th>產業</th><th>收盤</th><th>漲跌</th>
               <th>成交額</th><th>量比(20D)</th><th>盤整振幅</th><th>RS(20D)</th><th>訊號</th>
@@ -594,7 +785,7 @@ def build_reports(df: pd.DataFrame, bench: dict) -> tuple[str, str, str]:
       <h3 style="margin-top:24px;">📋 直接複製貼給 Gemini 深度解讀</h3>
       <pre style="background:#f7fafc;border:1px solid #e2e8f0;padding:12px;font-size:12px;white-space:pre-wrap;">{html.escape(gemini_text)}</pre>
       <p style="color:#718096;font-size:11px;margin-top:16px;">
-        資料源：yfinance 還原權息日 K；已套用流動性（成交額≥1億或量≥1,000張）與防跌深反彈濾網（站上月/季線且季線未下彎）。
+        資料源：yfinance 還原權息日 K；已套用流動性（成交額≥1億或量≥1,000張）。主策略嚴格要求站上月/季線且季線未下彎；糾結均線突破提醒採 5/10/20/60MA 往回 20 日收斂偵測（含盤中/收盤突破與半年線/年線位階標記）。
       </p>
     </div>
     """
