@@ -18,12 +18,13 @@ import yfinance as yf
 # ==============================================================================
 # 可調參數區（經驗初始值，實盤觀察後可依偏好微調）
 # ==============================================================================
-MIN_TURNOVER_TWD = 100_000_000   # 流動性門檻：日成交額 >= 1 億元
-MIN_VOLUME_SHARES = 1_000_000    # 流動性門檻：或日成交量 >= 1,000 張（1,000,000 股）
-MIN_CLOSE_POS = 0.65             # 收盤需在當日 K 棒上緣 35% 內（防長上影線假突破）
-MIN_COIL_DAYS = 40               # 突破前近期橫盤壓縮觀察天數
-MAX_COIL_RANGE_PCT = 0.35        # 近期橫盤振幅上限（35%，防 V 型急殺急彈）
-PREBREAK_BAND_PCT = 0.04         # 創高前兆：距區間上緣 4% 內帶量測試
+MIN_TURNOVER_TWD = 100_000_000       # 流動性門檻：日成交額 >= 1 億元
+MIN_VOLUME_SHARES = 1_000_000        # 流動性門檻：或日成交量 >= 1,000 張（1,000,000 股）
+MIN_TURNOVER_FLOOR_TWD = 50_000_000  # 千張條件之最低成交額底線 >= 5,000 萬元
+MIN_CLOSE_POS = 0.65                 # 收盤需在當日 K 棒上緣 35% 內（防長上影線假突破）
+MIN_COIL_DAYS = 40                   # 突破前近期橫盤壓縮觀察天數
+MAX_COIL_RANGE_PCT = 0.35            # 近期橫盤振幅上限（35%，防 V 型急殺急彈）
+PREBREAK_BAND_PCT = 0.04             # 創高前兆：距區間上緣 4% 內帶量測試
 
 # 日線與週線突破週期分級（名稱, K棒數, 對應最小量比, 最大區間振幅上限）
 DAILY_WINDOWS = [
@@ -297,8 +298,11 @@ def analyze_stock(df: pd.DataFrame, meta: dict, market_date_str: str, bench: dic
     prev_close = float(past["Close"].iloc[-1])
     turnover_twd = close * vol
 
-    # --- A. 流動性濾網 ---
-    if not (turnover_twd >= MIN_TURNOVER_TWD or vol >= MIN_VOLUME_SHARES):
+    # --- A. 流動性濾網（方案 B：日成交額 >= 1 億，或 >= 1,000 張且成交額 >= 5,000 萬）---
+    if not (
+        turnover_twd >= MIN_TURNOVER_TWD
+        or (vol >= MIN_VOLUME_SHARES and turnover_twd >= MIN_TURNOVER_FLOOR_TWD)
+    ):
         return None
 
     # --- B. 基本指標與 K 棒強度 ---
@@ -459,9 +463,12 @@ def analyze_tangle_breakout(df: pd.DataFrame, meta: dict, market_date_str: str, 
     if prev_close <= 0:
         return None
 
-    # --- A. 流動性濾網（與主策略一致）---
+    # --- A. 流動性濾網（與主策略一致：日成交額 >= 1 億，或 >= 1,000 張且成交額 >= 5,000 萬）---
     turnover_twd = close * vol
-    if not (turnover_twd >= MIN_TURNOVER_TWD or vol >= MIN_VOLUME_SHARES):
+    if not (
+        turnover_twd >= MIN_TURNOVER_TWD
+        or (vol >= MIN_VOLUME_SHARES and turnover_twd >= MIN_TURNOVER_FLOOR_TWD)
+    ):
         return None
 
     # --- B. 量能與漲幅計算 ---
@@ -785,7 +792,7 @@ def build_reports(df: pd.DataFrame, bench: dict) -> tuple[str, str, str]:
       <h3 style="margin-top:24px;">📋 直接複製貼給 Gemini 深度解讀</h3>
       <pre style="background:#f7fafc;border:1px solid #e2e8f0;padding:12px;font-size:12px;white-space:pre-wrap;">{html.escape(gemini_text)}</pre>
       <p style="color:#718096;font-size:11px;margin-top:16px;">
-        資料源：yfinance 還原權息日 K；已套用流動性（成交額≥1億或量≥1,000張）。主策略嚴格要求站上月/季線且季線未下彎；糾結均線突破提醒採 5/10/20/60MA 往回 20 日收斂偵測（含盤中/收盤突破與半年線/年線位階標記）。
+        資料源：yfinance 還原權息日 K；已套用流動性（日成交額≥1億，或量≥1,000張且成交額≥5,000萬）。主策略嚴格要求站上月/季線且季線未下彎；糾結均線突破提醒採 5/10/20/60MA 往回 20 日收斂偵測（含盤中/收盤突破與半年線/年線位階標記）。
       </p>
     </div>
     """
