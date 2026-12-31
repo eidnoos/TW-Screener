@@ -2,8 +2,8 @@ name: Daily TW Right-Side Screener
 
 on:
   schedule:
-    # UTC 11:50 = 台灣時間 19:50（週一至週五，預留執行與排隊時間）
-    - cron: '50 11 * * 1-5'
+    # UTC 13:30 = 台灣時間 21:30（週一至週五，待三大法人與資券入庫後執行）
+    - cron: '30 13 * * 1-5'
   workflow_dispatch: # 支援手動一鍵觸發測試
 
 jobs:
